@@ -1,0 +1,6 @@
+{
+  "name": "workflow-author",
+  "description": "Author deterministic multi-agent Workflow orchestration scripts (agent, pipeline, parallel, phase).",
+  "version": "0.1.0",
+  "author": { "name": "eighteyes" }
+}
