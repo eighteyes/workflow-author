@@ -1,6 +1,6 @@
 ---
 name: workflow-author
-description: "Author a new Claude Code Workflow — a deterministic multi-agent orchestration script driven by the Workflow tool (agent / pipeline / parallel / phase / log). Use when the user wants to build, create, or design a workflow, fan out subagents over a work-list, pipeline multi-stage agent work, or turn a repetitive multi-agent task into a reusable script. Produces a runnable workflow script (inline or saved under .claude/workflows/) plus a launch call. Carries the verbatim Workflow tool spec, two worked examples (deep-research, code-review), a copy-paste starter template, a shipping checklist, and reverse-engineered runtime internals (concurrency caps, journaling/resume, budget, structured-output enforcement). Trigger on 'author a workflow', 'make a workflow', 'new workflow', 'write a workflow', 'orchestrate agents', 'fan out subagents', 'pipeline these agents', 'workflow skill', 'turn this into a workflow'. Do NOT trigger for invoking an existing named workflow (just call Workflow), for a single-agent task (use the Agent tool), or for debugging a workflow run (read its transcript dir)."
+description: "Author a new Claude Code Workflow — a deterministic multi-agent orchestration script driven by the Workflow tool (agent / pipeline / parallel / phase / log), where the script, not the model, decides control flow. Use when the user wants to build, create, or design a workflow, fan out subagents over a work-list, pipeline multi-stage agent work, adversarially verify findings before trusting them, or turn a repetitive multi-agent task into a reusable saved script. Produces a runnable workflow script (inline or saved under .claude/workflows/<name>.js) plus its launch call. Trigger on 'author a workflow', 'make a workflow', 'new workflow', 'write a workflow', 'orchestrate agents', 'fan out subagents', 'pipeline these agents', 'workflow skill', 'turn this into a workflow'. Do NOT trigger for invoking an existing named workflow (just call the Workflow tool), for a single-agent task (use the Agent tool), or for debugging a workflow run (read its transcript dir)."
 ---
 
 # workflow-author
@@ -22,6 +22,19 @@ Reach for a workflow ONLY when at least one holds:
 Stay solo (inline tools) or use a single `Agent` when: the task is one read/search/edit, a quick question, or a linear job with no fan-out. **One subagent is not a workflow.**
 
 Hybrid is usually right: **scout inline first** (list the files, find the channels, scope the diff) to discover the work-list, *then* call the workflow to pipeline over it. You don't need to know the shape before the task — only before the orchestration step.
+
+**Beyond one run — the multi-run campaign.** A single workflow is one run that returns once. A long horizon is a *chain* of runs, stitched by real commands the caller executes **between** them — and the caller (a live session, a headless `claude -p`, or a bash `while`) has the full toolset the workflow VM lacks: filesystem, git, exec. Persistence lives in the seam, not the run. The loop the caller owns:
+
+```
+1. Workflow(...) returns its structured object.
+2. Caller PERSISTS it — write/append STATE.md, `git commit` the checkpoint.
+3. Caller GATES it with a real command — run the tests / `tsc --noEmit`;
+   advance only on exit 0. On failure: bump an attempt counter in STATE.md,
+   re-fire or HALT past a cap.
+4. Caller fires the NEXT Workflow(...) with args derived from the last return.
+```
+
+Depth-1 `workflow(name, args)` composes runs *inside* one run; multi-run *chaining* happens one level up, in the caller, where the between-run commands run. The reference implementation is the mega chain — `mega-brainstorm → mega-plan → mega-build → mega-ship`, four separate workflow runs whose caller threads `.ai/plan/<name>/` between them as the persisted state. So authoring for a long horizon = authoring the phase-workflows AND the thin caller-loop that persists + gates between them: the state file, the git checkpoint, and the exit-0 gate are the caller's job, not the workflow's. Three durability tiers, by what the state must outlive: the parent's attention → `agent()`; the run's crash → the workflow journal (`resumeFromRunId`, same-session); the machine's power / a session gap → git + STATE.md on disk, re-read by the next run cold. A reboot doesn't end the campaign — the next caller reads STATE.md and fires the next run.
 
 ## The mental model
 
@@ -123,6 +136,7 @@ const verified = await parallel(deduped.map(f => () => agent(verifyPrompt(f), { 
 - **Multi-modal sweep** — parallel agents each searching a *different way* (by-container / by-content / by-entity / by-time); each blind to the others.
 - **Completeness critic** — a final agent asking "what's missing — modality not run, claim unverified, source unread?"; its output is the next round.
 - **No silent caps** — if you bound coverage (top-N, sampling, no-retry), `log()` what you dropped. Silent truncation reads as "covered everything".
+- **Chained build (advancing state)** — for a workflow that *advances an artifact* leg by leg (not audits a static one), three controls keep a headless run honest. (1) **Ground truth over the predecessor's report** — each stage re-reads the actual artifact (the `git diff`, the file, the test output) rather than trusting the prior agent's prose that it succeeded; a producer's "done" is a claim, the next agent reads the tree. (2) **Exit-0 gate, not an LLM opinion** — a build leg counts as done only when a *command* an agent runs exits 0 (test passes, `tsc --noEmit` clean, file exists); machine-check code, reserve the skeptic-agent/LLM-judge for prose and findings. (3) **Bounded-attempt stuck-detector** — a leg that fails its gate loops to fix, but capped: N attempts, then HALT and return a `blocked` object (or surface an `AskUserQuestion` fork), never a silent re-spin. Track attempts per leg in the accumulator you spread forward, and `log()` the halt.
 - **Surface progress via a `message` field + `phases[]` digest** — a workflow is headless and returns once; it can't push to main chat mid-run (`log()` only feeds the live `/workflows` view). So give every agent schema a `message: string` ("one-line status for the human"), `log()` each as it lands (live view), AND accumulate them into a `phases[]` array in the **return value** (what main chat actually reads at completion). The return is the channel; build the per-phase, per-agent report into it. For reaction *during* the run, split into phase-workflows (decisionNode) — that's the only way to get the main loop in the loop between phases.
 - **Verbatim vs generated text** (conversation / debate / game / multi-turn workflows) — when agents feed a running transcript, split the two text-kinds at the schema. *Verbatim* source (a prior message, a posed riddle, the question under test) lives in the script's `transcript` array and is passed to the next agent **as data to react to, never to reproduce**. *Generated* contribution (the reply, the move, the guess) is all the agent should emit. Left loose, a weak agent **leaks the source** — parrots the prompt's clues back as "analysis," and in a hidden-answer game it states the solution in its open line, killing the suspense the judge is supposed to resolve. Guard explicitly: (1) split the **hidden literal** (judged, e.g. `guess`) from the **spoken line** (rendered, e.g. `attempt`), and in the spoken field's description forbid quoting/paraphrasing the input and stating the answer; (2) under weak models (`model:'haiku'`) persona/voice **collapses to a neutral analyst register** — re-assert voice forcefully *per call* (a `VOICE` block in the prompt), don't trust the system-prompt capsule alone.
 
@@ -174,6 +188,10 @@ worktree edits assumed to land        deliverable strands in orphan worktrees   
 one merge agent eats the whole pool   100s of findings overflow its context     map-reduce: merge chunks (~50), then merge the merges; truncate evidence per item
 mutating objects returned by          journaling serializes results — you get   collect into a keyed map, apply to your own
   parallel()/pipeline()                 CLONES; mutations silently vanish          objects in the same stage scope
+LLM-judge verifies buildable code     vibes pass a broken build                  exit-0 command gate (test/tsc/file-exists); LLM-judge for prose only
+stage trusts predecessor's "done"     builds a leg on an unverified success      re-read ground truth (git diff/file/test output), not the report
+fix-loop with no attempt cap          silent infinite re-spin on a stuck leg    cap attempts/leg → HALT + blocked object / AskUserQuestion
+one run expected to span the horizon  journal ≠ cold-boot; state dies on gap    chain N runs; caller persists STATE.md + git-commits + exit-0-gates between Workflow() calls
 ```
 
 ## Failure modes & error handling
@@ -214,6 +232,8 @@ Every invocation persists its script under the session dir and returns the path.
 - [ ] What matters is independently verified (skeptic or panel), defaulting to refuted-if-uncertain — and no agent judges/scores its own output.
 - [ ] Parallel writers can't race verifiers or each other (worktrees, per-file verify, or barrier writes before tree-wide checks); merge/synthesize stages chunk when the pool can be large.
 - [ ] Every dead-end returns a useful partial object with a `stats` block.
+- [ ] Advancing/build legs gate on an exit-0 command (not an LLM opinion), re-read ground truth over the prior stage's claim, and cap fix-attempts per leg before halting.
+- [ ] A long horizon is authored as a *chain* of runs: the caller persists STATE.md, git-commits a checkpoint, and exit-0-gates between each `Workflow()` call — the phase-workflows plus the thin caller-loop, not one run.
 - [ ] No `Date.now`/`Math.random`/`new Date()`; no TS; no fs in the body.
 - [ ] Loops terminate (until-dry counter / budget guard / hard count) well under 1000 agents.
 - [ ] Coverage caps are `log()`-ged, not silent.
